@@ -1,6 +1,6 @@
 # Contributing to Rowflow
 
-Thanks for helping. Small fixes, new task types, docs and bug reports are all welcome.
+Thanks for helping. Small fixes, new connectors, docs and bug reports are all welcome.
 
 ## Before you start
 
@@ -20,16 +20,16 @@ pytest
 
 Generator tests are skipped automatically when Airflow is not installed. SQL changes can be checked against a throwaway Postgres: load `sql/001_schema.sql`, `002_sample_data.sql`, `003_views.sql` in order.
 
-## Adding a task type
+## Adding a connector
 
-Create one folder under `dags/dag_factory/task_types/` with `spec.py`, `build.py` and a `README.md`: see [task_types/README.md](dags/dag_factory/task_types/README.md). Include a sample row and document every setting.
+Create `dags/dag_factory/connectors/<system>.py` defining `SOURCE` and/or `SINK`: see [connectors/README.md](dags/dag_factory/connectors/README.md#add-a-connector). Include a sample row and document every setting. New quality check types go in `dags/dag_factory/quality/checks.py`.
 
 ## Pull request checklist
 
-- [ ] New task types follow the one-folder layout (`spec.py` pure Python, `build.py` imports providers inside `build()`)
-- [ ] `pytest` passes; `validation.py` and `task_types/*/spec.py` still import without Airflow installed
+- [ ] New connectors keep module-level imports free of Airflow and import providers inside `build()` functions
+- [ ] `pytest` passes; `validation.py`, `connectors/` and `quality/` still import without Airflow installed
 - [ ] SQL files still load in order on an empty database
-- [ ] New settings or task types are documented
+- [ ] New settings, connectors or check types are documented
 - [ ] No secrets, hostnames or personal data in the diff
 - [ ] Describe how you tested it (and what you could not test)
 

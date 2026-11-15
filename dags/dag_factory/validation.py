@@ -1,12 +1,16 @@
 """Pure-Python validation (no Airflow imports), shared by the sync job and the DAG generator.
 
-Generic rules live here (ids, groups, dependency graph). Rules for each task type live in
-task_types/<type>/spec.py.
+Generic rules live here (ids, groups, dependency graph). Rules for each source / sink live in
+connectors/<system>.py, the planner that combines them in connectors/compose.py, and the rules for
+quality checks in quality/.
 """
 import re
 from graphlib import CycleError, TopologicalSorter
 
-from .task_types import TASK_TYPES, get_spec
+from . import quality
+from .connectors.base import RouteError
+from .connectors.compose import route_errors
+from .connectors.legacy import resolve
 
 ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,250}$")
 ALLOWED_PARAMS = {"retries", "pool", "retry_delay_seconds"}
@@ -32,7 +36,7 @@ def sort_groups(groups):
 
 
 def _task_errors(task, group_ids):
-    tid, task_type = task["task_id"], task["task_type"]
+    tid = task["task_id"]
     errors = []
     if not ID_RE.match(tid):
         errors.append(f"invalid task_id '{tid}'")
@@ -41,19 +45,23 @@ def _task_errors(task, group_ids):
     bad = set(task.get("params", {})) - ALLOWED_PARAMS
     if bad:
         errors.append(f"disallowed params {sorted(bad)}")
-    if task_type not in TASK_TYPES:
-        return [*errors, f"unknown task_type '{task_type}'"]
+    try:
+        resolved = resolve(task)                               # source_type + sink_type, or a legacy task_type
+    except RouteError as e:
+        return [*errors, str(e)]
 
-    spec = get_spec(task_type)
     mapping = task.get("mapping")
     if mapping is not None and not (isinstance(mapping, list) and all(isinstance(m, dict) for m in mapping)):
         return [*errors, "mapping must be a list of objects"]
-    if mapping and not spec.supports_mapping:
-        errors.append(f"mapping not supported for {task_type}")
+    steps = 0
     for entry in mapping or [{}]:          # with mapping, every entry together with the base must be complete
-        source = {**task.get("source_config", {}), **entry.get("source", {})}
-        sink = {**task.get("sink_config", {}), **entry.get("sink", {})}
-        errors += spec.validate(source, sink)
+        source = {**resolved.source, **entry.get("source", {})}
+        sink = {**resolved.sink, **entry.get("sink", {})}
+        route, steps = route_errors(tid, resolved.source_type, source, resolved.sink_type, sink, resolved.staging)
+        errors += route
+    if mapping and steps > 1:
+        errors.append(f"mapping not supported for {resolved.source_type} -> {resolved.sink_type}: "
+                      f"it needs {steps} steps, mapping works only for single-step routes")
     return list(dict.fromkeys(errors))
 
 
@@ -74,6 +82,7 @@ def validate(cfg):
     group_ids = {g["group_id"] for g in cfg.get("groups", [])}
     for task in tasks:
         errs += [f"{task['task_id']}: {m}" for m in _task_errors(task, group_ids)]
+    errs += quality.validate(cfg)                              # checks, their targets, generated task ids
 
     graph = {i: set() for i in ids}                            # upstream / downstream checks
     for dep in cfg.get("dependencies", []):

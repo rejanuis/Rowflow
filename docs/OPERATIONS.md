@@ -87,26 +87,42 @@ Common validation messages:
 | `dependency cycle: [...]` | Remove one dependency in the cycle |
 | `dependency a->b references unknown/inactive task` | Fix the task ID or reactivate the task |
 | `missing source.bucket` (or similar) | Add the key to `source_config` / `sink_config` |
-| `unknown task_type` | Use one of the types below |
+| `unknown source_type` / `unknown sink_type` | Use `postgres`, `bigquery`, `gcs` or `s3` |
+| `staging.uri is required ...` | The route moves data database → database (or through BigQuery ↔ S3): set `task_config.staging_config` |
+| `check <id>: ...` | A `quality_check_config` row is invalid: see [quality/README.md](../dags/dag_factory/quality/README.md) |
 | `group 'x' has unknown parent` | Create the parent group first |
 | `DAG has no active tasks` | Add at least one active task |
 | `sink.table must look like project.dataset.table` | Use the full three-part BigQuery table name |
 | `sink.write_disposition must be one of ...` | Use `WRITE_APPEND`, `WRITE_TRUNCATE` or `WRITE_EMPTY` (and `CREATE_IF_NEEDED` / `CREATE_NEVER` for create) |
-| `mapping not supported for pg_to_bq` | Remove `mapping`; multi-step types cannot be mapped |
+| `mapping not supported for ...` | Remove `mapping`; only single-step routes can be mapped |
 | `disallowed params [...]` | `params` may only contain `retries`, `pool`, `retry_delay_seconds` |
 
-## 5. Task types and their settings
+## 5. Sources, sinks and their settings
 
-Each type has its own folder with a settings reference: [`dags/dag_factory/task_types/`](../dags/dag_factory/task_types/README.md). Summary:
+Set `source_type` and `sink_type` (`postgres`, `bigquery`, `gcs`, `s3`) in any combination; the full settings reference, staging area and routing rules are in [`connectors/README.md`](../dags/dag_factory/connectors/README.md). `source_config` and `sink_config` are JSON. **Bold** keys are required.
 
-`source_config` and `sink_config` are JSON. **Bold** keys are required.
-
-| task_type | source_config | sink_config |
+| System | source_config | sink_config |
 |---|---|---|
-| `gcs_to_bq` | **bucket**, **objects** (list), format (`CSV` default), skip_leading_rows | **table** (`project.dataset.table`), write_disposition, create_disposition, autodetect, conn_id |
-| `bq_to_bq` | **sql** | **table**, write_disposition, create_disposition, conn_id |
-| `pg_to_bq` | **conn_id** (Airflow connection), **sql**, **staging_bucket**, staging_prefix | **table**, write_disposition, conn_id |
-| `bq_to_files` | **table**, conn_id | **uri** (`gs://bucket/path/*.csv`), format |
+| `postgres` | **conn_id**, **sql** or **table** | **conn_id**, **table**, write_mode (`append` / `truncate`) |
+| `bigquery` | **sql** or **table**, temp_table | **table** (`project.dataset.table`), write_disposition, create_disposition, autodetect, conn_id |
+| `gcs` / `s3` | **uri** or **bucket** + **objects**; format | **uri** or **bucket** + prefix; format |
+
+When data must pass through files between two databases, add a staging area: `UPDATE task_config SET staging_config = '{"uri":"gs://stg/staging"}' WHERE ...;`
+
+Legacy rows (`task_type` = `gcs_to_bq`, `bq_to_bq`, `pg_to_bq`, `bq_to_files`) keep working.
+
+### Upgrading an existing installation
+
+```bash
+docker compose exec -T configdb psql -U postgres -d config < sql/migrations/004_free_connectors_and_quality.sql
+docker compose exec -T configdb psql -U postgres -d config < sql/003_views.sql
+```
+
+Then trigger `metadata_sync`. S3 routes and the Postgres file loader need `apache-airflow-providers-amazon`, `pandas` and `pyarrow` in the Airflow image (see `.env.example`).
+
+## 5b. Quality monitoring
+
+Gate tasks run the checks of `quality_check_config` at the end of a task group and of the DAG. Reference: [`quality/README.md`](../dags/dag_factory/quality/README.md). A failed blocking check fails the gate task; its log lists every check with its result. To silence a check without deleting it, set `is_active = false` or `on_fail = 'warn'`.
 
 `params` (optional): `{"retries": 2, "pool": "etl", "retry_delay_seconds": 300}`.
 
@@ -119,7 +135,7 @@ UPDATE task_config SET mapping = '[
 WHERE dag_id = 'sales_daily' AND task_id = 'multi_tables';
 ```
 
-With mapping, each entry together with the base config must contain every required key. Mapping is not supported for `pg_to_bq`.
+With mapping, each entry together with the base config must contain every required key. Mapping is only supported for single-step routes.
 
 ## 6. Connections for real runs
 

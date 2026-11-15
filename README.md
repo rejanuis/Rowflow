@@ -11,9 +11,9 @@
 [![Postgres](https://img.shields.io/badge/Postgres-config%20store-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Redis](https://img.shields.io/badge/Redis-metadata%20cache-DC382D?logo=redis&logoColor=white)](https://redis.io/)
 ![Status: alpha](https://img.shields.io/badge/status-alpha-orange)
-[![Stars](https://img.shields.io/github/stars/rejanuis/rowflow?style=social)](https://github.com/rejanuis/rowflow)
+[![Stars](https://img.shields.io/github/stars/<your-user>/rowflow?style=social)](https://github.com/<your-user>/rowflow)
 
-[Quick start](#-quick-start) · [Interactive ERD](docs/erd.html) · [Task types](dags/dag_factory/task_types/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Docs](#-documentation-guides)
+[Quick start](#-quick-start) · [Interactive ERD](docs/erd.html) · [Connectors](dags/dag_factory/connectors/README.md) · [Quality checks](dags/dag_factory/quality/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Docs](#-documentation-guides)
 
 </div>
 
@@ -65,7 +65,8 @@ Change a schedule, add a task or rewire a dependency with an `UPDATE`, not a cod
 | | |
 |---|---|
 | 🗄️ **Config as data** | DAGs, nested task groups, tasks and dependencies in Postgres, with an [interactive ERD](docs/erd.html) |
-| 🧩 **One folder per task type** | GCS → BigQuery, BigQuery → BigQuery, Postgres → BigQuery, BigQuery → files. [Add your own](#-add-your-own-task-type-in-one-folder) in minutes |
+| 🧩 **Any source, any sink** | Pick Postgres, BigQuery, GCS or S3 on each side. The planner chains extract / copy / load steps. [Add a connector](#-add-your-own-connector) in one file |
+| 🛡️ **Quality gates** | Row count, nulls, uniqueness, freshness, custom SQL and file checks run in a gate at the end of each task group and of the DAG |
 | 🔁 **Dynamic task mapping** | A JSON list in the config becomes one task instance per entry |
 | ✅ **Validated before it goes live** | Cycles, unknown tasks, missing or malformed settings are caught at sync time; a bad DAG keeps its last good version |
 | ⚡ **A cache between DB and Airflow** | The generator reads Redis only and never touches your config database, so a DB hiccup can’t break DAG parsing |
@@ -80,13 +81,14 @@ flowchart LR
   V --> S{{"metadata_sync DAG<br/>validate + delta write"}}
   S --> R[("Redis<br/>metadata-cache")]
   R --> G["dynamic_dag_generator.py<br/>single file"]
-  G --> T["task_types/<br/>one folder per type"]
+  G --> T["connectors/<br/>any source to any sink"]
+  G --> Q["quality/<br/>gate tasks"]
   G --> AF["Airflow 3<br/>DAGs, groups, tasks"]
 ```
 
 - The **config DB** holds your pipeline definitions. The view `v_dag_metadata` returns one ready-to-use row per DAG.
 - The **`metadata_sync` DAG** validates every DAG (cycles, unknown tasks, missing settings), then writes only the changed ones to the **metadata-cache** (Redis). A bad config keeps its last good version.
-- The **single generator file** reads only the cache, never the database, and builds all DAGs, task groups and tasks. Operators come from the task type folders.
+- The **single generator file** reads only the cache, never the database, and builds all DAGs, task groups and tasks. Operators come from the connectors, and quality gates from the quality package.
 - Airflow’s own metastore is filled by Airflow itself when it parses the generator. Never write to it directly.
 - Access is through an **nginx TLS proxy on port 8443**; Airflow no longer uses port 8080.
 
@@ -105,10 +107,10 @@ The bundled sample (`sql/002_sample_data.sql`) also shows nested task groups, a 
 
 ## ⚡ Quick start
 
-You need Docker Compose 2.24.4 or newer, `bash` and `openssl`.
+You need Docker Compose 2.24.4 or newer, `bash` and `openssl`. Replace `<your-user>` with the repository owner.
 
 ```bash
-git clone https://github.com/rejanuis/rowflow.git && cd rowflow
+git clone https://github.com/<your-user>/rowflow.git && cd rowflow
 curl -LfO 'https://airflow.apache.org/docs/apache-airflow/stable/docker-compose.yaml'
 bash scripts/setup_security.sh                       # random secrets + dev TLS certificate
 
@@ -126,36 +128,56 @@ docker compose exec airflow-apiserver airflow users create \
 
 Open **https://localhost:8443**, log in, unpause and trigger **`metadata_sync`**, and the `sales_daily` DAG appears about a minute later. Every step, with troubleshooting, is in [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md).
 
-## 🧰 Supported task types
+## 🧰 Sources and sinks
 
-| task_type | Flow | Operators used |
-|---|---|---|
-| [`gcs_to_bq`](dags/dag_factory/task_types/gcs_to_bq/README.md) | GCS → BigQuery | GCSToBigQueryOperator |
-| [`bq_to_bq`](dags/dag_factory/task_types/bq_to_bq/README.md) | BigQuery → BigQuery | BigQueryInsertJobOperator |
-| [`pg_to_bq`](dags/dag_factory/task_types/pg_to_bq/README.md) | Postgres → BigQuery | PostgresToGCS + GCSToBigQuery (built as a small task group) |
-| [`bq_to_files`](dags/dag_factory/task_types/bq_to_files/README.md) | BigQuery → files in GCS | BigQueryToGCSOperator |
+Set `source_type` and `sink_type` on a task: any pair from `postgres`, `bigquery`, `gcs`, `s3` works (16 combinations).
 
-Dynamic task mapping: set `task_config.mapping` to a list of overrides and you get one task instance per entry. Settings for each type are in its folder README and in [docs/OPERATIONS.md](docs/OPERATIONS.md).
-
-## 🧩 Add your own task type in one folder
-
-```
-dags/dag_factory/task_types/
-└── my_new_type/
-    ├── spec.py      # required settings + validation rules (pure Python)
-    ├── build.py     # build(task_id, source, sink) -> operator(s)
-    └── README.md
+```sql
+INSERT INTO task_config(dag_id, task_id, source_type, sink_type, source_config, sink_config) VALUES
+ ('sales_daily','orders_to_s3','postgres','s3','{"conn_id":"pg_crm","sql":"select * from orders"}','{"uri":"s3://lake/orders/","format":"parquet"}'),
+ ('sales_daily','orders_back', 's3','postgres','{"uri":"s3://lake/orders/*.parquet"}','{"conn_id":"pg_crm","table":"public.orders_copy"}');
 ```
 
-Folders are discovered automatically, so there is no central list to edit. A `spec.py` defines what the type needs, `build.py` creates the operator, and validation runs at sync time. Step by step: [task_types/README.md](dags/dag_factory/task_types/README.md).
+| Route | Steps built |
+|---|---|
+| database → files (`postgres`/`bigquery` → `gcs`/`s3`) | extract into the files |
+| files → database | load from the files |
+| database → database | extract to a staging area, then load |
+| files → files | copy |
+| bigquery → bigquery | one query job |
+
+Details, every setting, the staging area and BigQuery/S3 bridging: [connectors/README.md](dags/dag_factory/connectors/README.md). Existing rows with `gcs_to_bq`, `bq_to_bq`, `pg_to_bq` or `bq_to_files` keep working. Dynamic task mapping (a `mapping` list = one task instance per entry) works for single-step routes.
+
+## 🛡️ Quality monitoring
+
+Add rows to `quality_check_config`. Where checks exist, a gate task becomes the last task of the task group and of the DAG, so neither is marked successful while a blocking check fails. A check can also run right after its task (`blocking`), so downstream tasks wait for it.
+
+```sql
+INSERT INTO quality_check_config(dag_id, check_id, scope, task_id, check_type, params, blocking) VALUES
+ ('sales_daily','orders_not_empty','task','orders_gcs','row_count','{"min_rows":1}', TRUE);
+```
+
+Check types, scopes and failure policy (`fail` / `warn`): [quality/README.md](dags/dag_factory/quality/README.md).
+
+## 🧩 Add your own connector
+
+```
+dags/dag_factory/connectors/my_system.py     # defines SOURCE and/or SINK (an Endpoint)
+```
+
+Modules are discovered automatically and combine with every existing connector, so one file gives you routes to and from all other systems. Step by step: [connectors/README.md](dags/dag_factory/connectors/README.md#add-a-connector).
 
 ## 🗺️ Data model
 
-Seven tables and one read-model view. **[Explore the interactive ERD](docs/erd.html)**: click a table to see how it connects. (To host it, enable GitHub Pages for the `/docs` folder.)
+Nine tables and one read-model view. **[Explore the interactive ERD](docs/erd.html)**: click a table to see how it connects. (To host it, enable GitHub Pages for the `/docs` folder.)
 
 ```mermaid
 erDiagram
   task_type_catalog ||--o{ task_config : "typed by"
+  connector_catalog ||--o{ task_config : "source / sink (logical link)"
+  dag_config ||--o{ quality_check_config : "quality checks"
+  task_config ||--o{ quality_check_config : "checked by"
+  task_group_config ||--o{ quality_check_config : "group gate"
   dag_config ||--o{ task_group_config : has
   dag_config ||--o{ task_config : has
   task_group_config ||--o{ task_group_config : "parent_group"
@@ -198,15 +220,18 @@ config/webserver_config.py        login settings (FAB auth manager)
 security/nginx/airflow.conf       TLS reverse proxy config
 scripts/setup_security.sh         generates secrets + dev TLS certificate
 sql/001_schema.sql                tables
+sql/migrations/                   upgrade scripts for existing databases
 sql/002_sample_data.sql           sample pipeline (sales_daily)
 sql/003_views.sql                 v_dag_metadata (read model for the sync)
 dags/metadata_sync_dag.py         the sync DAG (every 3h + manual trigger)
 dags/dynamic_dag_generator.py     single file: builds DAGs/groups/tasks from the cache
-dags/dag_factory/task_types/      one folder per task type (spec.py + build.py)
+dags/dag_factory/connectors/      one file per system (postgres, bigquery, gcs, s3) + the source/sink planner
+dags/dag_factory/quality/         quality check types, gate logic
+dags/dag_factory/runtime.py       worker-side steps: file copy, files -> Postgres
 dags/dag_factory/validation.py    shared validation (pure Python)
 dags/dag_factory/metadata_sync.py sync logic
 dags/.airflowignore               tells Airflow not to scan dag_factory/ as DAG files
-tests/                            pytest tests (validation; generator with real Airflow)
+tests/                            pytest tests (validation, routes, quality checks; generator with real Airflow; Postgres loads)
 sync/sync_metadata_cache.py       command-line version of the sync (fallback)
 docs/                             guides, architecture notes and the interactive ERD
 ```
@@ -225,27 +250,28 @@ docs/                             guides, architecture notes and the interactive
 
 **Alpha.** Tested: SQL schema and views on a real Postgres, validation rules, cache write logic, and secret and TLS generation. The generator is covered by `pytest` tests that build the sample DAG (nested groups, task mapping, dependencies) with real Airflow 3.4 and the Google provider. It has not run in production yet, so please report what you find.
 
-- No Postgres → BigQuery type mapping yet: `pg_to_bq` relies on BigQuery autodetect.
-- No data quality checks in the task types yet.
+- No explicit type mapping between databases: BigQuery uses autodetect, and the Postgres sink needs an existing table (columns matched by name).
+- Quality results are logged and kept as XCom; there is no results table yet.
 - Hive: no direct operator. Use `bq_to_files`, then a Hive external table.
-- Dynamic task mapping is not supported for the multi-step `pg_to_bq` type.
+- Dynamic task mapping works only for single-step routes (not for database → database, `bigquery → s3`, `s3 → bigquery`).
 - A single generator file builds every DAG in a shard, so load-test before going to thousands of DAGs (see OPERATIONS, “Scaling”).
 - Phase 2 (UI, CRUD API, monitoring agent) is not built yet.
 
 ## 🛣️ Roadmap
 
-- [x] Config schema, view, validation, cache, sync DAG, secure compose setup, one-folder task types
+- [x] Config schema, view, validation, cache, sync DAG, secure compose setup, free source/sink connectors, quality gates
 - [x] Unit tests for validation and the generator (`pytest`)
 - [ ] CI (GitHub Actions) running the tests
-- [ ] Postgres → BigQuery type mapping and data quality checks per task type
+- [x] Free source/sink composition (Postgres, BigQuery, GCS, S3) and quality gates
+- [ ] Explicit type mapping between databases, a quality results table
 - [ ] Phase 2: web UI to build pipelines (pick source and sink)
 - [ ] Phase 2: CRUD API over the config tables
 - [ ] Phase 2: AI monitoring agent for failed or unfinished DAGs
-- [ ] More task types, per-team permissions, SSO example
+- [ ] More connectors (MySQL, Snowflake, ...), per-team permissions, SSO example
 
 ## 🤝 Contributing
 
-Issues and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). New task types are the easiest first contribution. If Rowflow saves you time, a ⭐ helps others find it. Please report vulnerabilities privately: [.github/SECURITY.md](.github/SECURITY.md).
+Issues and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). New connectors and check types are the easiest first contribution. If Rowflow saves you time, a ⭐ helps others find it. Please report vulnerabilities privately: [.github/SECURITY.md](.github/SECURITY.md).
 
 ## 📄 License
 

@@ -52,8 +52,8 @@ def test_multi_step_type_becomes_extract_then_load(dags):
 
 def test_dependencies_follow_upstream_downstream(dags):
     dag = dags["sales_daily"]
-    assert dag.task_dict["mart.daily_mart"].upstream_task_ids == {
-        "ingest.orders_gcs", "ingest.multi_tables", "ingest.ingest_pg.customers_pg.load"}
+    assert dag.task_dict["mart.daily_mart"].upstream_task_ids == {      # orders_gcs is guarded by a blocking check
+        "ingest.orders_gcs_quality", "ingest.multi_tables", "ingest.ingest_pg.customers_pg.load"}
     assert dag.task_dict["export_csv"].upstream_task_ids == {"mart.daily_mart"}
 
 
@@ -61,3 +61,85 @@ def test_mapping_and_params(dags):
     dag = dags["sales_daily"]
     assert type(dag.task_dict["ingest.multi_tables"]).__name__ == "MappedOperator"
     assert dag.task_dict["ingest.orders_gcs"].retries == 2
+
+
+# ---- free composition ----
+def test_any_source_any_sink_tasks_are_built(dags):
+    dag = dags["sales_daily"]
+    assert type(dag.task_dict["lake.orders_to_s3"]).__name__ == "SqlToS3Operator"
+    stage = dag.task_dict["lake.mart_to_s3.extract"]                       # bigquery -> s3: export to GCS, then copy
+    assert type(stage).__name__ == "BigQueryToGCSOperator"
+    copy = dag.task_dict["lake.mart_to_s3.copy"]
+    assert copy.upstream_task_ids == {"lake.mart_to_s3.extract"}
+    assert copy.python_callable.__name__ == "copy_objects"
+    load = dag.task_dict["lake.s3_to_pg"]                                  # s3 -> postgres: one runtime step
+    assert load.python_callable.__name__ == "load_files_to_postgres" and load.op_kwargs["write_mode"] == "truncate"
+
+
+def test_free_route_depends_like_any_other_task(dags):
+    dag = dags["sales_daily"]
+    assert dag.task_dict["lake.s3_to_pg"].upstream_task_ids == {"lake.orders_to_s3"}
+    assert "lake.mart_to_s3.extract" in dag.task_dict["mart.daily_mart"].downstream_task_ids
+
+
+# ---- quality gates ----
+def test_blocking_check_sits_between_task_and_downstream(dags):
+    dag = dags["sales_daily"]
+    check = dag.task_dict["ingest.orders_gcs_quality"]
+    assert check.upstream_task_ids == {"ingest.orders_gcs"}
+    assert "mart.daily_mart" in check.downstream_task_ids
+
+
+def test_group_gate_is_the_last_task_of_its_group(dags):
+    dag = dags["sales_daily"]
+    gate = dag.task_dict["ingest.ingest_pg.quality_check"]
+    assert gate.upstream_task_ids == {"ingest.ingest_pg.customers_pg.load"}
+    assert gate.downstream_task_ids == {"dag_quality_gate"}                # leaf of the group => the DAG gate waits
+    mart = dag.task_dict["mart.quality_check"]
+    assert mart.upstream_task_ids == {"mart.daily_mart"}
+
+
+def test_dag_gate_waits_for_everything(dags):
+    dag = dags["sales_daily"]
+    gate = dag.task_dict["dag_quality_gate"]
+    assert dag.leaves == [gate]                                           # nothing runs after it: DAG success follows it
+    assert {"export_csv", "mart.quality_check", "ingest.ingest_pg.quality_check", "lake.quality_check"} <= gate.upstream_task_ids
+    assert gate.op_kwargs["checks"][0]["check_id"] == "export_present"
+
+
+def test_non_blocking_task_checks_run_in_the_group_gate(dags):
+    dag = dags["sales_daily"]
+    ids = [c["check_id"] for c in dag.task_dict["ingest.ingest_pg.quality_check"].op_kwargs["checks"]]
+    assert ids == ["customers_unique"]
+    assert "ingest.quality_check" not in dag.task_dict                    # no checks assigned => no gate
+
+
+def test_a_dag_without_checks_has_no_gates(monkeypatch):
+    server = fakeredis.FakeServer()
+    cfg = fresh()
+    cfg["quality_checks"] = []
+    monkeypatch.setenv("CONFIG_CACHE_URL", "redis://fake/0")
+    monkeypatch.setattr(redis.Redis, "from_url", staticmethod(lambda url, **kw: fakeredis.FakeRedis(server=server)))
+    metadata_sync.publish(fakeredis.FakeRedis(server=server), {"sales_daily": cfg}, {"sales_daily"}, 1)
+    spec = importlib.util.spec_from_file_location("gen2", GENERATOR)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    dag = module.sales_daily
+    assert not [t for t in dag.task_dict if "quality" in t]
+
+
+def test_gate_fails_the_task_on_a_blocking_failure_and_passes_warnings(monkeypatch):
+    from airflow.exceptions import AirflowFailException
+
+    from dag_factory.quality import gate
+
+    class Rows:
+        def first(self, sql):
+            return (0,)
+    check = lambda cid, on_fail: {"check_id": cid, "check_type": "row_count", "scope": "dag", "params": {},
+                                  "target": {"type": "postgres", "table": "t", "conn_id": "c"}, "on_fail": on_fail}
+    import dag_factory.quality.runners as runners
+    monkeypatch.setattr(runners, "get_runner", lambda target: Rows())
+    with pytest.raises(AirflowFailException, match="FAIL"):
+        gate.run_quality_gate(label="x", checks=[check("a", "fail")])
+    assert gate.run_quality_gate(label="x", checks=[check("b", "warn")])[0]["status"] == "failed"

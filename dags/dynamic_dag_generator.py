@@ -1,8 +1,11 @@
 # airflow dag generator -- the ONE file that turns cached metadata into Airflow DAGs.
 # It reads ONLY the metadata-cache (Redis) and never connects to the config database.
 #
-# Flow:  cache -> load_configs() -> build_dag() -> _build_task() -> task_types/<type>/build.py
-# Every source-to-sink type lives in its own folder: dag_factory/task_types/<type>/{spec.py,build.py}.
+# Flow:  cache -> load_configs() -> build_dag() -> _build_task() -> connectors/compose.plan(source, sink)
+# Any source can be combined with any sink: each system (postgres, bigquery, gcs, s3) is one module in
+# dag_factory/connectors/, and the planner chains extract / copy / load steps between them.
+# Quality gates (dag_factory/quality/) are added as the last task of a task group and of the DAG.
+import contextlib
 import json
 import logging
 import os
@@ -10,7 +13,9 @@ import re
 from datetime import datetime, timedelta
 
 from airflow.sdk import DAG, TaskGroup
-from dag_factory.task_types import get_builder
+from dag_factory import quality
+from dag_factory.connectors.compose import plan
+from dag_factory.connectors.legacy import resolve
 from dag_factory.validation import sort_groups, validate
 
 log = logging.getLogger(__name__)
@@ -19,41 +24,56 @@ N_SHARDS = int(os.environ.get("DAG_SHARDS", "1"))             # keep equal to th
 
 # ---- tasks ----
 def _common_args(task):
-    """Operator arguments shared by every task type (from task_config.params)."""
+    """Operator arguments shared by every task (from task_config.params)."""
     args = dict(task.get("params", {}))
     if "retry_delay_seconds" in args:
         args["retry_delay"] = timedelta(seconds=args.pop("retry_delay_seconds"))
     return args
 
 
+def _steps(task_id, resolved, source, sink):
+    """Plan the route and build its operators (Airflow providers are imported here, not at parse start)."""
+    actions = plan(task_id, resolved.source_type, source, resolved.sink_type, sink, resolved.staging)
+    return [action.build()._replace(name=action.name) for action in actions]
+
+
+def _make(step, **extra):
+    return step.operator(**{**(step.fixed or {}), **step.kwargs}, **extra)
+
+
 def _build_task(task):
     """Create the Airflow object for one task_config row; returns the node to wire dependencies on."""
     task_id, common = task["task_id"], _common_args(task)
-    build = get_builder(task["task_type"])
-    source, sink = task["source_config"], task["sink_config"]
+    resolved = resolve(task)                                   # source_type + sink_type (or a legacy task_type)
 
     if task.get("mapping"):                                    # dynamic task mapping: one instance per entry
-        steps = [build(task_id, {**source, **m.get("source", {})}, {**sink, **m.get("sink", {})})[0]
-                 for m in task["mapping"]]
-        return steps[0].operator.partial(task_id=task_id, **common).expand_kwargs([s.kwargs for s in steps])
+        steps = [_steps(task_id, resolved, {**resolved.source, **m.get("source", {})},
+                        {**resolved.sink, **m.get("sink", {})})[0] for m in task["mapping"]]
+        return steps[0].operator.partial(task_id=task_id, **(steps[0].fixed or {}), **common) \
+            .expand_kwargs([s.kwargs for s in steps])
 
-    steps = build(task_id, source, sink)
+    steps = _steps(task_id, resolved, resolved.source, resolved.sink)
     if len(steps) == 1:                                        # the usual case: a single operator
-        return steps[0].operator(task_id=task_id, **steps[0].kwargs, **common)
-    with TaskGroup(group_id=task_id) as group:                 # multi-step type: steps run in order
+        return _make(steps[0], task_id=task_id, **common)
+    with TaskGroup(group_id=task_id) as group:                 # multi-step route: steps run in order
         previous = None
         for step in steps:
-            operator = step.operator(task_id=step.name, **step.kwargs, **common)
+            operator = _make(step, task_id=step.name, **common)
             if previous:
                 previous >> operator
             previous = operator
     return group
 
 
+def _gate(task_id, label, checks):
+    """A quality gate: evaluates the checks and fails (so its group / the DAG fails) when a blocking one does."""
+    return _make(quality.gate_step(label, checks), task_id=task_id, retries=1, retry_delay=timedelta(minutes=2))
+
+
 # ---- dags ----
 def build_dag(cfg):
-    """Create one DAG (groups, tasks, dependencies) from a validated metadata payload."""
-    validate(cfg)                                              # cycles, unknown refs, per-type required config
+    """Create one DAG (groups, tasks, dependencies, quality gates) from a validated metadata payload."""
+    validate(cfg)                                              # cycles, unknown refs, routes, quality checks
     owner = cfg["team_name"]
     with DAG(dag_id=cfg["dag_id"], schedule=cfg["schedule"], catchup=False,
              start_date=datetime.fromisoformat(cfg["start_date"]),
@@ -61,19 +81,41 @@ def build_dag(cfg):
              default_args={"owner": owner, **cfg.get("default_args", {})},
              description=cfg.get("description"),
              tags=[*cfg.get("tags", []), f"team:{owner}", f"project:{cfg['project_name']}"]) as dag:
+        ordered = sort_groups(cfg["groups"])                   # parents first
         groups = {}
-        for g in sort_groups(cfg["groups"]):                   # parents first
+        for g in ordered:
             groups[g["group_id"]] = TaskGroup(g["group_id"], parent_group=groups.get(g.get("parent_group")))
-        nodes = {}
+        checks = quality.plan_checks(cfg)
+
+        nodes, exits = {}, {}                                  # exits: what downstream tasks wait for
+        members = {gid: [] for gid in groups}                  # direct children of each group ...
+        root = []                                              # ... and of the DAG
         for task in cfg["tasks"]:
-            group = groups.get(task.get("group_id"))
-            if group:
-                with group:
-                    nodes[task["task_id"]] = _build_task(task)
-            else:
-                nodes[task["task_id"]] = _build_task(task)
+            task_id, gid = task["task_id"], task.get("group_id")
+            with groups[gid] if gid else contextlib.nullcontext():
+                node = nodes[task_id] = exits[task_id] = _build_task(task)
+                if task_id in checks.inline:                   # blocking checks: downstream waits for them
+                    exits[task_id] = _gate(quality.inline_id(task_id), f"task {task_id}", checks.inline[task_id])
+                    node >> exits[task_id]
+            (members[gid] if gid else root).append(exits[task_id])
+        for g in ordered:
+            parent = g.get("parent_group")
+            (members[parent] if parent else root).append(groups[g["group_id"]])
+
         for dep in cfg["dependencies"]:                        # upstream -> downstream
-            nodes[dep["upstream"]] >> nodes[dep["downstream"]]
+            exits[dep["upstream"]] >> nodes[dep["downstream"]]
+
+        for g in reversed(ordered):                            # children first, so a parent sees their gates
+            gid = g["group_id"]
+            if checks.groups.get(gid):
+                with groups[gid]:
+                    gate = _gate(quality.GROUP_GATE_ID, f"group {gid}", checks.groups[gid])
+                for member in members[gid]:
+                    member >> gate
+        if checks.dag:                                         # last task of the DAG
+            gate = _gate(quality.DAG_GATE_ID, f"dag {cfg['dag_id']}", checks.dag)
+            for member in root:
+                member >> gate
     return dag
 
 

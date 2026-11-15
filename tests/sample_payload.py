@@ -1,32 +1,66 @@
-"""A payload shaped like one row of v_dag_metadata: nested groups, all four task types, mapping."""
+"""A payload shaped like one row of v_dag_metadata: nested groups, legacy task types, freely composed
+source/sink tasks, dynamic mapping and quality checks."""
 import copy
 
 
-def _task(task_id, task_type, source, sink, group_id=None, **extra):
-    return {"task_id": task_id, "group_id": group_id, "task_type": task_type, "source_config": source,
-            "sink_config": sink, "mapping": None, "params": {}, **extra}
+def _task(task_id, source, sink, group_id=None, *, task_type=None, source_type=None, sink_type=None,
+          staging=None, **extra):
+    return {"task_id": task_id, "group_id": group_id, "task_type": task_type or "transfer",
+            "source_type": source_type, "sink_type": sink_type, "source_config": source, "sink_config": sink,
+            "staging_config": staging or {}, "mapping": None, "params": {}, **extra}
+
+
+def _check(check_id, scope, check_type, params=None, **extra):
+    return {"check_id": check_id, "scope": scope, "task_id": None, "group_id": None, "check_type": check_type,
+            "params": params or {}, "target": None, "on_fail": "fail", "blocking": False, **extra}
 
 
 PAYLOAD = {
     "dag_id": "sales_daily", "team_name": "data-eng", "project_name": "sales", "description": None,
     "schedule": "0 2 * * *", "start_date": "2026-01-01", "max_active_runs": 1, "default_args": {}, "tags": [],
     "groups": [{"group_id": "ingest", "parent_group": None}, {"group_id": "ingest_pg", "parent_group": "ingest"},
-               {"group_id": "mart", "parent_group": None}],
+               {"group_id": "mart", "parent_group": None}, {"group_id": "lake", "parent_group": None}],
     "tasks": [
-        _task("orders_gcs", "gcs_to_bq", {"bucket": "raw", "objects": ["orders/*.csv"]},
-              {"table": "proj.raw.orders"}, "ingest", params={"retries": 2}),
-        _task("customers_pg", "pg_to_bq", {"conn_id": "pg", "sql": "select 1", "staging_bucket": "stg"},
-              {"table": "proj.raw.customers"}, "ingest_pg"),
-        _task("multi_tables", "gcs_to_bq", {"bucket": "raw", "format": "PARQUET"}, {}, "ingest", mapping=[
+        # legacy task types (rows written before free composition) keep working
+        _task("orders_gcs", {"bucket": "raw", "objects": ["orders/*.csv"]}, {"table": "proj.raw.orders"}, "ingest",
+              task_type="gcs_to_bq", params={"retries": 2}),
+        _task("customers_pg", {"conn_id": "pg", "sql": "select 1", "staging_bucket": "stg"},
+              {"table": "proj.raw.customers"}, "ingest_pg", task_type="pg_to_bq"),
+        _task("multi_tables", {"bucket": "raw", "format": "PARQUET"}, {}, "ingest", task_type="gcs_to_bq", mapping=[
             {"source": {"objects": ["a/*.parquet"]}, "sink": {"table": "proj.raw.a"}},
             {"source": {"objects": ["b/*.parquet"]}, "sink": {"table": "proj.raw.b"}}]),
-        _task("daily_mart", "bq_to_bq", {"sql": "select 1"}, {"table": "proj.mart.daily"}, "mart"),
-        _task("export_csv", "bq_to_files", {"table": "proj.mart.daily"}, {"uri": "gs://exports/daily/*.csv"}),
+        _task("daily_mart", {"sql": "select 1"}, {"table": "proj.mart.daily"}, "mart", task_type="bq_to_bq"),
+        _task("export_csv", {"table": "proj.mart.daily"}, {"uri": "gs://exports/daily/*.csv"},
+              task_type="bq_to_files"),
+        # free composition: pick any source and any sink
+        _task("orders_to_s3", {"conn_id": "pg", "sql": "select * from orders"},
+              {"uri": "s3://lake/orders/{{ ds_nodash }}/", "format": "parquet"}, "lake",
+              source_type="postgres", sink_type="s3"),
+        _task("mart_to_s3", {"table": "proj.mart.daily"}, {"uri": "s3://lake/mart/", "format": "csv"}, "lake",
+              source_type="bigquery", sink_type="s3", staging={"uri": "gs://stg/staging"}),
+        _task("s3_to_pg", {"uri": "s3://lake/orders/{{ ds_nodash }}/*.parquet"},
+              {"conn_id": "pg", "table": "public.orders_copy", "write_mode": "truncate"}, "lake",
+              source_type="s3", sink_type="postgres"),
     ],
     "dependencies": [{"upstream": "orders_gcs", "downstream": "daily_mart"},
                      {"upstream": "customers_pg", "downstream": "daily_mart"},
                      {"upstream": "multi_tables", "downstream": "daily_mart"},
-                     {"upstream": "daily_mart", "downstream": "export_csv"}],
+                     {"upstream": "daily_mart", "downstream": "export_csv"},
+                     {"upstream": "daily_mart", "downstream": "mart_to_s3"},
+                     {"upstream": "orders_to_s3", "downstream": "s3_to_pg"}],
+    "quality_checks": [
+        # blocking: runs right after the task; daily_mart waits for it
+        _check("orders_not_empty", "task", "row_count", {"min_rows": 1}, task_id="orders_gcs", blocking=True),
+        # not blocking: runs in the gate at the end of the task's group (ingest_pg)
+        _check("customers_unique", "task", "unique", {"columns": ["customer_id"]}, task_id="customers_pg"),
+        # group scope with an explicit target
+        _check("mart_fresh", "group", "freshness", {"column": "order_ts", "max_age_hours": 30}, group_id="mart",
+               target={"type": "bigquery", "table": "proj.mart.daily"}, on_fail="warn"),
+        # a file sink checked through the sink itself
+        _check("lake_files", "task", "files", {"min_files": 1}, task_id="orders_to_s3"),
+        # dag scope: runs in the very last task
+        _check("export_present", "dag", "files", {"min_files": 1}, target={"type": "gcs", "uri": "gs://exports/daily/*.csv"}),
+    ],
 }
 
 
