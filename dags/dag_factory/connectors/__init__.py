@@ -8,7 +8,7 @@ import pkgutil
 
 from .base import Action, Endpoint, FileLocation, RouteError, Step  # noqa: F401  (re-exported)
 
-_SUPPORT = {"base", "compose", "legacy"}
+_SUPPORT = {"base", "compose"}
 
 
 def _discover():

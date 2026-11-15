@@ -14,10 +14,28 @@ Run and task are appended: <uri>/<ds_nodash>/<task_id>/part-*.<format>
 from __future__ import annotations
 
 import dataclasses
+from typing import NamedTuple
 
 from . import get_sink, get_source
 from .base import (DEFAULT_CONN, Action, FileLocation, RouteError, Step, normalize_format, parse_uri,
                    python_operator)
+
+
+class Resolved(NamedTuple):
+    source_type: str
+    sink_type: str
+    source: dict
+    sink: dict
+    staging: dict
+
+
+def resolve(task: dict) -> Resolved:
+    """The source / sink part of a task_config row (as found in the DAG payload)."""
+    source_type, sink_type = task.get("source_type"), task.get("sink_type")
+    if not (source_type and sink_type):
+        raise RouteError("source_type and sink_type are required")
+    return Resolved(source_type, sink_type, dict(task.get("source_config") or {}),
+                    dict(task.get("sink_config") or {}), dict(task.get("staging_config") or {}))
 
 
 def _staging(task_id: str, staging: dict, allowed: tuple[str, ...], what: str, fmt: str | None = None) -> FileLocation:

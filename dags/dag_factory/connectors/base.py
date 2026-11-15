@@ -157,7 +157,7 @@ class Endpoint:
     mediums: tuple[str, ...] = ()                                 # database kind: file media it reads/writes natively
     location: Callable[[dict], FileLocation] | None = None        # files kind
     extract: Callable[..., list[Action]] | None = None            # database source: (task_id, cfg, dest) -> actions
-    load: Callable[..., list[Action]] | None = None               # database sink:   (task_id, src, cfg) -> actions
+    load: Callable[..., list[Action]] | None = None              # database sink:   (task_id, src, cfg) -> actions
     direct: dict = field(default_factory=dict)                    # {sink system: handler} routes without staging
     settings: dict = field(default_factory=dict)                  # documentation / UI: {key: help text}
 

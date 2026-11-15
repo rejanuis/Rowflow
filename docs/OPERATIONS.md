@@ -16,10 +16,10 @@ Example: a DAG with two tasks, where the second runs after the first.
 INSERT INTO dag_config(dag_id, team_name, project_name, schedule, start_date)
 VALUES ('marketing_daily', 'marketing', 'campaigns', '0 3 * * *', '2026-11-01');
 
-INSERT INTO task_config(dag_id, task_id, task_type, source_config, sink_config) VALUES
- ('marketing_daily', 'load_clicks',   'gcs_to_bq',
+INSERT INTO task_config(dag_id, task_id, source_type, sink_type, source_config, sink_config) VALUES
+ ('marketing_daily', 'load_clicks',   'gcs', 'bigquery',
   '{"bucket":"mkt-raw","objects":["clicks/*.csv"]}', '{"table":"my-proj.mkt.clicks"}'),
- ('marketing_daily', 'build_summary', 'bq_to_bq',
+ ('marketing_daily', 'build_summary', 'bigquery', 'bigquery',
   '{"sql":"select channel, count(*) n from `my-proj.mkt.clicks` group by 1"}', '{"table":"my-proj.mkt.summary"}');
 
 INSERT INTO task_dependency VALUES ('marketing_daily', 'load_clicks', 'build_summary');
@@ -109,16 +109,18 @@ Set `source_type` and `sink_type` (`postgres`, `bigquery`, `gcs`, `s3`) in any c
 
 When data must pass through files between two databases, add a staging area: `UPDATE task_config SET staging_config = '{"uri":"gs://stg/staging"}' WHERE ...;`
 
-Legacy rows (`task_type` = `gcs_to_bq`, `bq_to_bq`, `pg_to_bq`, `bq_to_files`) keep working.
+Runnable examples for all 16 source / sink combinations and for task and group dependencies: [`examples/`](../examples/README.md).
 
 ### Upgrading an existing installation
 
 ```bash
 docker compose exec -T configdb psql -U postgres -d config < sql/migrations/004_free_connectors_and_quality.sql
+docker compose exec -T configdb psql -U postgres -d config < sql/migrations/005_drop_task_type.sql
+docker compose exec -T configdb psql -U postgres -d config < sql/migrations/006_group_dependency.sql
 docker compose exec -T configdb psql -U postgres -d config < sql/003_views.sql
 ```
 
-Then trigger `metadata_sync`. S3 routes and the Postgres file loader need `apache-airflow-providers-amazon`, `pandas` and `pyarrow` in the Airflow image (see `.env.example`).
+`005` converts rows that still use the old `task_type` values (`gcs_to_bq`, `bq_to_bq`, `pg_to_bq`, `bq_to_files`) to `source_type` / `sink_type`, then drops `task_config.task_type` and the `task_type_catalog` table. For `pg_to_bq` rows, `staging_bucket` / `staging_prefix` move to `staging_config`. Then trigger `metadata_sync`; it republishes every DAG because the payload changed. S3 routes and the Postgres file loader need `apache-airflow-providers-amazon`, `pandas` and `pyarrow` in the Airflow image (see `.env.example`).
 
 ## 5b. Quality monitoring
 

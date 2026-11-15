@@ -5,6 +5,7 @@
 # Any source can be combined with any sink: each system (postgres, bigquery, gcs, s3) is one module in
 # dag_factory/connectors/, and the planner chains extract / copy / load steps between them.
 # Quality gates (dag_factory/quality/) are added as the last task of a task group and of the DAG.
+# Dependencies: task -> task (task_dependency) and group -> group / task <-> group (group_dependency).
 import contextlib
 import json
 import logging
@@ -14,8 +15,7 @@ from datetime import datetime, timedelta
 
 from airflow.sdk import DAG, TaskGroup
 from dag_factory import quality
-from dag_factory.connectors.compose import plan
-from dag_factory.connectors.legacy import resolve
+from dag_factory.connectors.compose import plan, resolve
 from dag_factory.validation import sort_groups, validate
 
 log = logging.getLogger(__name__)
@@ -44,7 +44,7 @@ def _make(step, **extra):
 def _build_task(task):
     """Create the Airflow object for one task_config row; returns the node to wire dependencies on."""
     task_id, common = task["task_id"], _common_args(task)
-    resolved = resolve(task)                                   # source_type + sink_type (or a legacy task_type)
+    resolved = resolve(task)                                   # source_type, sink_type, their configs, staging
 
     if task.get("mapping"):                                    # dynamic task mapping: one instance per entry
         steps = [_steps(task_id, resolved, {**resolved.source, **m.get("source", {})},
@@ -112,6 +112,10 @@ def build_dag(cfg):
                     gate = _gate(quality.GROUP_GATE_ID, f"group {gid}", checks.groups[gid])
                 for member in members[gid]:
                     member >> gate
+        for dep in cfg.get("group_dependencies") or []:        # group-level edges, after the gates exist so a
+            up = groups[dep["upstream_group"]] if dep.get("upstream_group") else exits[dep["upstream_task"]]
+            down = groups[dep["downstream_group"]] if dep.get("downstream_group") else nodes[dep["downstream_task"]]
+            up >> down                                         # group: its last tasks (incl. gate) -> first tasks
         if checks.dag:                                         # last task of the DAG
             gate = _gate(quality.DAG_GATE_ID, f"dag {cfg['dag_id']}", checks.dag)
             for member in root:

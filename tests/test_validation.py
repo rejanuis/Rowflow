@@ -17,13 +17,14 @@ def test_sample_payload_is_valid():
     validate(fresh())
 
 
-def test_payload_without_quality_checks_or_staging_keys_is_still_valid():
-    cfg = fresh()                                              # payloads cached before this feature have neither
+def test_payload_without_quality_checks_or_staging_is_still_valid():
+    cfg = fresh()                                              # payloads cached before the quality feature
     cfg.pop("quality_checks")
+    cfg["tasks"] = [t for t in cfg["tasks"] if t["task_id"] not in ("customers_pg", "mart_to_s3")]
     for t in cfg["tasks"]:
-        t.pop("staging_config"), t.pop("source_type"), t.pop("sink_type")
-    cfg["tasks"] = [t for t in cfg["tasks"] if t["task_type"] != "transfer"]
-    cfg["dependencies"] = [d for d in cfg["dependencies"] if d["downstream"] not in ("mart_to_s3", "s3_to_pg")]
+        t.pop("staging_config")                                # single-step routes need no staging
+    cfg["dependencies"] = [d for d in cfg["dependencies"] if "customers_pg" not in d.values()
+                           and "mart_to_s3" not in d.values()]
     validate(cfg)
 
 
@@ -35,8 +36,7 @@ def test_all_connectors_are_discovered():
 # ---- tasks and routes ----
 def break_table(c): task(c, "daily_mart")["sink_config"]["table"] = "oops"
 def break_write(c): task(c, "daily_mart")["sink_config"]["write_disposition"] = "APPEND"
-def break_type(c): task(c, "daily_mart")["task_type"] = "nope"
-def break_traversal(c): task(c, "daily_mart")["task_type"] = "../../os"
+def break_no_types(c): task(c, "daily_mart").update(source_type=None, sink_type=None)
 def break_objects(c): task(c, "orders_gcs")["source_config"]["objects"] = "a.csv"
 def break_uri(c): task(c, "export_csv")["sink_config"]["uri"] = "s3://x"
 def break_mapping_pg(c): task(c, "customers_pg")["mapping"] = [{}]
@@ -65,14 +65,14 @@ def break_format(c): task(c, "orders_to_s3")["sink_config"]["format"] = "xml"
 
 
 @pytest.mark.parametrize("breaker, message", [
-    (break_table, "project.dataset.table"), (break_write, "write_disposition"), (break_type, "unknown task_type"),
-    (break_traversal, "unknown task_type"), (break_objects, "list of strings"), (break_uri, "gs://"),
+    (break_table, "project.dataset.table"), (break_write, "write_disposition"), (break_no_types, "source_type and sink_type are required"),
+    (break_objects, "list of strings"), (break_uri, "gs://"),
     (break_mapping_pg, "mapping not supported"), (break_mapping_entry, "missing sink.table"),
     (break_params, "disallowed params"), (break_cycle, "dependency cycle"), (break_ref, "unknown/inactive"),
     (break_self, "self dependency"), (break_group_cycle, "cycle in task group"),
     (break_group_ref, "unknown group"), (break_empty, "no active tasks"),
     (break_source_type, "unknown source_type 'oracle'"), (break_sink_type, "unknown sink_type"),
-    (break_half_pair, "must be set together"), (break_no_staging, "staging.uri is required"),
+    (break_half_pair, "source_type and sink_type are required"), (break_no_staging, "staging.uri is required"),
     (break_staging_medium, "staging.uri must be on gcs"), (break_staging_uri, "gs:// or s3://"),
     (break_avro, "cannot write avro"), (break_s3_uri, "s3://"), (break_pg_table, "[schema.]table"),
     (break_pg_mode, "write_mode"), (break_pg_conn, "missing sink.conn_id"),
@@ -150,3 +150,36 @@ def test_mapped_task_gets_one_check_per_entry():
     validate(cfg)
     ids = [c["check_id"] for c in plan_checks(cfg).groups["ingest"]]
     assert ids == ["multi_rows[0]", "multi_rows[1]"]
+
+
+# ---- group dependencies ----
+def gdep(up_group=None, up_task=None, down_group=None, down_task=None):
+    return {"upstream_group": up_group, "upstream_task": up_task, "downstream_group": down_group, "downstream_task": down_task}
+
+
+@pytest.mark.parametrize("dep, message", [
+    (gdep(), "set exactly one of upstream_group / upstream_task"),
+    (gdep("ingest", "orders_gcs", "mart"), "set exactly one of upstream_group / upstream_task"),
+    (gdep("ingest"), "set exactly one of downstream_group / downstream_task"),
+    (gdep("ghost", None, "mart"), "unknown group 'ghost'"),
+    (gdep("ingest", None, None, "ghost"), "unknown/inactive task 'ghost'"),
+    (gdep(None, "orders_gcs", None, "daily_mart"), "belongs in task_dependency"),
+    (gdep("mart", None, "mart"), "self dependency on group 'mart'"),
+    (gdep("empty", None, "mart"), "group 'empty' has no tasks"),
+    (gdep("mart", None, "ingest"), "dependency cycle"),                      # ingest >> mart already exists
+    (gdep("ingest", None, "ingest_pg"), "dependency cycle"),                 # a group before its own child
+    (gdep(None, "daily_mart", "ingest"), "dependency cycle"),                # mart task before the ingest group
+])
+def test_invalid_group_dependencies_are_rejected(dep, message):
+    cfg = fresh()
+    cfg["groups"].append({"group_id": "empty", "parent_group": None})
+    cfg["group_dependencies"].append(dep)
+    with pytest.raises(ConfigError, match=message):
+        validate(cfg)
+
+
+def test_group_dependency_cycle_is_found_across_task_and_group_edges():
+    cfg = fresh()
+    cfg["dependencies"].append({"upstream": "export_csv", "downstream": "orders_gcs"})   # export_csv >> ingest ...
+    with pytest.raises(ConfigError, match="dependency cycle"):                           # ... but ingest >> mart >> export_csv
+        validate(cfg)

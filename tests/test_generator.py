@@ -53,8 +53,9 @@ def test_multi_step_type_becomes_extract_then_load(dags):
 def test_dependencies_follow_upstream_downstream(dags):
     dag = dags["sales_daily"]
     assert dag.task_dict["mart.daily_mart"].upstream_task_ids == {      # orders_gcs is guarded by a blocking check
-        "ingest.orders_gcs_quality", "ingest.multi_tables", "ingest.ingest_pg.customers_pg.load"}
-    assert dag.task_dict["export_csv"].upstream_task_ids == {"mart.daily_mart"}
+        "ingest.orders_gcs_quality", "ingest.multi_tables", "ingest.ingest_pg.customers_pg.load",
+        "ingest.ingest_pg.quality_check"}                                # + the group dependency ingest >> mart
+    assert dag.task_dict["export_csv"].upstream_task_ids == {"mart.daily_mart", "mart.quality_check"}
 
 
 def test_mapping_and_params(dags):
@@ -94,7 +95,8 @@ def test_group_gate_is_the_last_task_of_its_group(dags):
     dag = dags["sales_daily"]
     gate = dag.task_dict["ingest.ingest_pg.quality_check"]
     assert gate.upstream_task_ids == {"ingest.ingest_pg.customers_pg.load"}
-    assert gate.downstream_task_ids == {"dag_quality_gate"}                # leaf of the group => the DAG gate waits
+    assert gate.downstream_task_ids == {"dag_quality_gate",                # leaf of the group => the DAG gate waits,
+                                        "mart.daily_mart"}                  # and so does group dependency ingest >> mart
     mart = dag.task_dict["mart.quality_check"]
     assert mart.upstream_task_ids == {"mart.daily_mart"}
 
@@ -143,3 +145,34 @@ def test_gate_fails_the_task_on_a_blocking_failure_and_passes_warnings(monkeypat
     with pytest.raises(AirflowFailException, match="FAIL"):
         gate.run_quality_gate(label="x", checks=[check("a", "fail")])
     assert gate.run_quality_gate(label="x", checks=[check("b", "warn")])[0]["status"] == "failed"
+
+
+# ---- group-level dependencies ----
+def test_group_to_group_waits_for_the_last_tasks_including_the_gate(dags):
+    mart_start = dags["sales_daily"].task_dict["mart.daily_mart"]
+    # nested group ingest_pg and its gate count as part of ingest; tasks inside ingest that have downstream
+    # tasks in the group are not leaves, so only the last ones are linked
+    assert {"ingest.orders_gcs_quality", "ingest.multi_tables", "ingest.ingest_pg.quality_check"} \
+        <= mart_start.upstream_task_ids
+    assert "ingest.orders_gcs" not in mart_start.upstream_task_ids
+
+
+def test_group_to_task_and_task_to_group(dags):
+    dag = dags["sales_daily"]
+    assert "mart.quality_check" in dag.task_dict["export_csv"].upstream_task_ids          # group -> task
+    for first in ("lake.orders_to_s3", "lake.mart_to_s3.extract"):                         # task -> group
+        assert "export_csv" in dag.task_dict[first].upstream_task_ids
+    assert "export_csv" not in dag.task_dict["lake.s3_to_pg"].upstream_task_ids            # only the first tasks
+
+
+def test_dag_without_group_dependencies_key_still_builds(monkeypatch):
+    server = fakeredis.FakeServer()
+    cfg = fresh()
+    cfg.pop("group_dependencies")                                                          # payload cached before this feature
+    monkeypatch.setenv("CONFIG_CACHE_URL", "redis://fake/0")
+    monkeypatch.setattr(redis.Redis, "from_url", staticmethod(lambda url, **kw: fakeredis.FakeRedis(server=server)))
+    metadata_sync.publish(fakeredis.FakeRedis(server=server), {"sales_daily": cfg}, {"sales_daily"}, 1)
+    spec = importlib.util.spec_from_file_location("gen3", GENERATOR)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.sales_daily.task_dict["export_csv"].upstream_task_ids == {"mart.daily_mart"}

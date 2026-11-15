@@ -17,7 +17,7 @@ from typing import NamedTuple
 
 from ..connectors import get_sink
 from ..connectors.base import DEFAULT_CONN, RouteError, Step, parse_uri, python_operator
-from ..connectors.legacy import resolve
+from ..connectors.compose import resolve
 from .checks import CHECKS, FILE_SYSTEMS, SQL_SYSTEMS, table_error
 
 ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,250}$")

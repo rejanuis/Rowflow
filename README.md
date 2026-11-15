@@ -44,11 +44,12 @@ with DAG("sales_daily", schedule="0 2 * * *",
 </td><td>
 
 ```sql
-INSERT INTO task_config(...) VALUES
- ('sales_daily','orders_gcs','gcs_to_bq',
+INSERT INTO task_config(dag_id, task_id,
+   source_type, sink_type, source_config, sink_config) VALUES
+ ('sales_daily','orders_gcs','gcs','bigquery',
   '{"bucket":"raw","objects":["orders/*.csv"]}',
   '{"table":"proj.raw.orders"}'),
- ('sales_daily','daily_mart','bq_to_bq',
+ ('sales_daily','daily_mart','bigquery','bigquery',
   '{"sql":"select ..."}',
   '{"table":"proj.mart.daily"}');
 INSERT INTO task_dependency VALUES
@@ -146,7 +147,7 @@ INSERT INTO task_config(dag_id, task_id, source_type, sink_type, source_config, 
 | files → files | copy |
 | bigquery → bigquery | one query job |
 
-Details, every setting, the staging area and BigQuery/S3 bridging: [connectors/README.md](dags/dag_factory/connectors/README.md). Existing rows with `gcs_to_bq`, `bq_to_bq`, `pg_to_bq` or `bq_to_files` keep working. Dynamic task mapping (a `mapping` list = one task instance per entry) works for single-step routes.
+Details, every setting, the staging area and BigQuery/S3 bridging: [connectors/README.md](dags/dag_factory/connectors/README.md). Runnable SQL for all 16 combinations and for task dependencies: [examples/](examples/README.md). To upgrade a database that still has the old `task_type` column, see [OPERATIONS](docs/OPERATIONS.md#upgrading-an-existing-installation). Dynamic task mapping (a `mapping` list = one task instance per entry) works for single-step routes.
 
 ## 🛡️ Quality monitoring
 
@@ -173,7 +174,6 @@ Nine tables and one read-model view. **[Explore the interactive ERD](docs/erd.ht
 
 ```mermaid
 erDiagram
-  task_type_catalog ||--o{ task_config : "typed by"
   connector_catalog ||--o{ task_config : "source / sink (logical link)"
   dag_config ||--o{ quality_check_config : "quality checks"
   task_config ||--o{ quality_check_config : "checked by"
@@ -184,11 +184,13 @@ erDiagram
   task_group_config ||--o{ task_config : contains
   task_config ||--o{ task_dependency : upstream
   task_config ||--o{ task_dependency : downstream
+  task_group_config ||--o{ group_dependency : "upstream / downstream group"
+  task_config ||--o{ group_dependency : "upstream / downstream task"
   dag_config ||--o{ dag_config_history : snapshots
   dag_config ||--o{ sync_log : logs
 ```
 
-UI mapping planned for Phase 2: `project_name / team_name` → `dag_config`, `etl_name` → `task_config.task_id`, upstream/downstream → `task_dependency`.
+UI mapping planned for Phase 2: `project_name / team_name` → `dag_config`, `etl_name` → `task_config.task_id`, upstream/downstream → `task_dependency` (task to task) and `group_dependency` (group to group, group to task, task to group).
 
 ## 🔒 Secure by default
 
@@ -248,26 +250,76 @@ docs/                             guides, architecture notes and the interactive
 
 ## 🔍 Status and known limits
 
-**Alpha.** Tested: SQL schema and views on a real Postgres, validation rules, cache write logic, and secret and TLS generation. The generator is covered by `pytest` tests that build the sample DAG (nested groups, task mapping, dependencies) with real Airflow 3.4 and the Google provider. It has not run in production yet, so please report what you find.
+**Alpha.** It has not run in production yet, so please report what you find.
 
-- No explicit type mapping between databases: BigQuery uses autodetect, and the Postgres sink needs an existing table (columns matched by name).
-- Quality results are logged and kept as XCom; there is no results table yet.
-- Hive: no direct operator. Use `bq_to_files`, then a Hive external table.
-- Dynamic task mapping works only for single-step routes (not for database → database, `bigquery → s3`, `s3 → bigquery`).
+**What is tested.** The `pytest` suite runs against Airflow 3.0.6 with the Google, Amazon and Postgres providers, and a real Postgres:
+
+- The SQL schema, views and constraints, including the group dependency table.
+- Validation rules, the route planner for all 16 source and sink combinations, and quality-check logic (with fake database and storage clients).
+- Building every example DAG in real Airflow: nested groups, dynamic mapping, task and group dependencies, quality gates and their wiring.
+- The worker-side file steps: copying between GCS and S3 (against an in-memory store) and loading csv, json and parquet files into a real Postgres, including NULLs, JSON columns and an all-or-nothing truncate and load.
+- The cache write logic.
+
+**Checked by hand, not in the test suite:** the upgrade path for an existing database (migrations 004 to 006 on a database created with the first version of the schema), and secret and TLS generation.
+
+**Not tested yet:** nothing has run against real BigQuery, GCS or S3, or inside the full Docker Compose stack. The operators are built and checked against the installed providers, but never executed. Quality checks have not run against real databases, so the SQL they send is covered only by unit tests. Other Airflow 3.x and provider versions are untested.
+
+**Known limits**
+
+*Data movement*
+- Databases exchange data through files. Database → database and BigQuery ↔ S3 routes need a staging area (`staging_config`), and anything involving BigQuery stages on `gs://`. Staged files are not deleted, so add a lifecycle rule on the bucket.
+- Staging paths use `{{ ds_nodash }}`. Check that manually triggered runs have a logical date on your Airflow version.
+- GCS ↔ S3 copies pass through the worker (temporary disk and bandwidth). Copies within the same cloud are server-side.
+- The Postgres sink loads into an **existing** table and matches columns by name. There is no type mapping or table creation; BigQuery uses autodetect. Empty CSV fields become NULL, and nested JSON becomes `jsonb` text. Avro is not supported for Postgres.
+- No incremental loading or change capture. Put your own filter in the source SQL.
+- Dynamic task mapping works only for single-step routes (not database → database, `bigquery → s3` or `s3 → bigquery`).
+- Hive: no direct operator. Use a BigQuery → GCS task, then a Hive external table.
+
+*Quality monitoring*
+- A gate exists only where checks are configured; results are logged and kept as XCom, with no results table or history.
+- Each check is a query or a file listing against the target, so mind the cost on large tables. A check that cannot be evaluated (connection, permissions) is retried once; a check that fails is not.
+
+*Dependencies and config*
+- A cycle is accepted by the database and rejected by the sync job, which keeps the DAG's last valid version and writes the reason to `sync_log`.
+- Group edges link the last tasks of one group to the first tasks of the other. A group with no tasks cannot be used in a dependency.
+- Schema changes are plain SQL files in `sql/migrations/`, applied by hand. There is no migration tool.
+
+*Scale and scope*
 - A single generator file builds every DAG in a shard, so load-test before going to thousands of DAGs (see OPERATIONS, “Scaling”).
+- Four systems today: Postgres, BigQuery, GCS, S3.
 - Phase 2 (UI, CRUD API, monitoring agent) is not built yet.
 
 ## 🛣️ Roadmap
 
-- [x] Config schema, view, validation, cache, sync DAG, secure compose setup, free source/sink connectors, quality gates
-- [x] Unit tests for validation and the generator (`pytest`)
+**Done**
+- [x] Config schema, read-model view, validation, cache, sync DAG, secure Compose setup
+- [x] Free source and sink composition (Postgres, BigQuery, GCS, S3), with staging and bridging handled by the planner
+- [x] Quality gates at the end of each task group and of the DAG, and blocking checks after a task
+- [x] Task, group and mixed dependencies
+- [x] Examples for every connector combination
+- [x] `pytest` suite for validation, routes, generator, SQL and worker steps
+
+**Next: trust it**
 - [ ] CI (GitHub Actions) running the tests
-- [x] Free source/sink composition (Postgres, BigQuery, GCS, S3) and quality gates
-- [ ] Explicit type mapping between databases, a quality results table
-- [ ] Phase 2: web UI to build pipelines (pick source and sink)
-- [ ] Phase 2: CRUD API over the config tables
-- [ ] Phase 2: AI monitoring agent for failed or unfinished DAGs
-- [ ] More connectors (MySQL, Snowflake, ...), per-team permissions, SSO example
+- [ ] Integration tests against emulators (MinIO for S3, a GCS emulator, the BigQuery emulator) and a run of the full Compose stack
+- [ ] Tests on more Airflow 3.x and provider versions, and a pinned, documented version matrix
+- [ ] First production pilot and a load test of the generator at scale
+
+**Next: data movement**
+- [ ] Create the Postgres target table from the source schema, and explicit type mapping between databases
+- [ ] Automatic cleanup of staged files
+- [ ] Incremental loads (watermark column) as a built-in option
+- [ ] More connectors (MySQL, Snowflake, ...)
+
+**Next: quality and operations**
+- [ ] Quality results table and history (without giving DAG code access to the config database)
+- [ ] Cycle check at insert time, and a migration tool for the SQL files
+- [ ] Per-team permissions and an SSO example
+
+**Phase 2**
+- [ ] Web UI to build pipelines (pick source and sink, add checks and dependencies)
+- [ ] CRUD API over the config tables
+- [ ] AI monitoring agent for failed or unfinished DAGs
 
 ## 🤝 Contributing
 

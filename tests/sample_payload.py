@@ -1,12 +1,10 @@
-"""A payload shaped like one row of v_dag_metadata: nested groups, legacy task types, freely composed
-source/sink tasks, dynamic mapping and quality checks."""
+"""A payload shaped like one row of v_dag_metadata: nested groups, tasks with different source / sink
+combinations, dynamic mapping and quality checks."""
 import copy
 
 
-def _task(task_id, source, sink, group_id=None, *, task_type=None, source_type=None, sink_type=None,
-          staging=None, **extra):
-    return {"task_id": task_id, "group_id": group_id, "task_type": task_type or "transfer",
-            "source_type": source_type, "sink_type": sink_type, "source_config": source, "sink_config": sink,
+def _task(task_id, source, sink, group_id=None, *, source_type, sink_type, staging=None, **extra):
+    return {"task_id": task_id, "group_id": group_id, "source_type": source_type, "sink_type": sink_type, "source_config": source, "sink_config": sink,
             "staging_config": staging or {}, "mapping": None, "params": {}, **extra}
 
 
@@ -21,18 +19,20 @@ PAYLOAD = {
     "groups": [{"group_id": "ingest", "parent_group": None}, {"group_id": "ingest_pg", "parent_group": "ingest"},
                {"group_id": "mart", "parent_group": None}, {"group_id": "lake", "parent_group": None}],
     "tasks": [
-        # legacy task types (rows written before free composition) keep working
+        # database and file endpoints in several combinations
         _task("orders_gcs", {"bucket": "raw", "objects": ["orders/*.csv"]}, {"table": "proj.raw.orders"}, "ingest",
-              task_type="gcs_to_bq", params={"retries": 2}),
-        _task("customers_pg", {"conn_id": "pg", "sql": "select 1", "staging_bucket": "stg"},
-              {"table": "proj.raw.customers"}, "ingest_pg", task_type="pg_to_bq"),
-        _task("multi_tables", {"bucket": "raw", "format": "PARQUET"}, {}, "ingest", task_type="gcs_to_bq", mapping=[
+              source_type="gcs", sink_type="bigquery", params={"retries": 2}),
+        _task("customers_pg", {"conn_id": "pg", "sql": "select 1"},
+              {"table": "proj.raw.customers"}, "ingest_pg", source_type="postgres", sink_type="bigquery",
+              staging={"uri": "gs://stg/staging/airflow", "format": "json"}),
+        _task("multi_tables", {"bucket": "raw", "format": "parquet"}, {}, "ingest", source_type="gcs", sink_type="bigquery", mapping=[
             {"source": {"objects": ["a/*.parquet"]}, "sink": {"table": "proj.raw.a"}},
             {"source": {"objects": ["b/*.parquet"]}, "sink": {"table": "proj.raw.b"}}]),
-        _task("daily_mart", {"sql": "select 1"}, {"table": "proj.mart.daily"}, "mart", task_type="bq_to_bq"),
+        _task("daily_mart", {"sql": "select 1"}, {"table": "proj.mart.daily"}, "mart",
+              source_type="bigquery", sink_type="bigquery"),
         _task("export_csv", {"table": "proj.mart.daily"}, {"uri": "gs://exports/daily/*.csv"},
-              task_type="bq_to_files"),
-        # free composition: pick any source and any sink
+              source_type="bigquery", sink_type="gcs"),
+        # more combinations
         _task("orders_to_s3", {"conn_id": "pg", "sql": "select * from orders"},
               {"uri": "s3://lake/orders/{{ ds_nodash }}/", "format": "parquet"}, "lake",
               source_type="postgres", sink_type="s3"),
@@ -48,6 +48,13 @@ PAYLOAD = {
                      {"upstream": "daily_mart", "downstream": "export_csv"},
                      {"upstream": "daily_mart", "downstream": "mart_to_s3"},
                      {"upstream": "orders_to_s3", "downstream": "s3_to_pg"}],
+    "group_dependencies": [
+        # a whole group before a whole group (including its quality gate)
+        {"upstream_group": "ingest", "upstream_task": None, "downstream_group": "mart", "downstream_task": None},
+        # a group before one task, and one task before a group
+        {"upstream_group": "mart", "upstream_task": None, "downstream_group": None, "downstream_task": "export_csv"},
+        {"upstream_group": None, "upstream_task": "export_csv", "downstream_group": "lake", "downstream_task": None},
+    ],
     "quality_checks": [
         # blocking: runs right after the task; daily_mart waits for it
         _check("orders_not_empty", "task", "row_count", {"min_rows": 1}, task_id="orders_gcs", blocking=True),

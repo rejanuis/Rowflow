@@ -5,8 +5,7 @@ import pytest
 
 from dag_factory.connectors import SINKS, SOURCES, catalog
 from dag_factory.connectors.base import RouteError, folder_of, infer_format, literal_prefix, normalize_format
-from dag_factory.connectors.compose import plan
-from dag_factory.connectors.legacy import resolve
+from dag_factory.connectors.compose import plan, resolve
 
 SRC = {"postgres": {"conn_id": "pg", "sql": "select 1"}, "bigquery": {"table": "p.d.t"},
        "gcs": {"uri": "gs://raw/orders/*.csv"}, "s3": {"uri": "s3://raw/orders/*.csv"}}
@@ -69,25 +68,16 @@ def test_staging_format_follows_the_files_that_are_copied():
     assert [a.name for a in stage] == ["copy", "load"]          # parquet is kept through the bridge
 
 
-# ---- legacy rows ----
-def test_legacy_pg_to_bq_gets_json_staging_from_its_old_keys():
-    task = {"task_type": "pg_to_bq", "source_config": {"conn_id": "pg", "sql": "x", "staging_bucket": "stg",
-                                                          "staging_prefix": "p"}, "sink_config": {"table": "a.b.c"}}
-    r = resolve(task)
-    assert (r.source_type, r.sink_type, r.staging) == ("postgres", "bigquery", {"uri": "gs://stg/p", "format": "json"})
-    assert [a.name for a in plan("t", r.source_type, r.source, r.sink_type, r.sink, r.staging)] == ["extract", "load"]
+# ---- task rows ----
+def test_resolve_reads_source_sink_and_staging_from_a_task_row():
+    r = resolve({"source_type": "s3", "sink_type": "postgres", "source_config": {"a": 1}, "staging_config": None})
+    assert (r.source_type, r.sink_type, r.source, r.sink, r.staging) == ("s3", "postgres", {"a": 1}, {}, {})
 
 
-@pytest.mark.parametrize("legacy, pair", [("gcs_to_bq", ("gcs", "bigquery")), ("bq_to_bq", ("bigquery", "bigquery")),
-                                          ("bq_to_files", ("bigquery", "gcs"))])
-def test_legacy_task_types_map_to_a_source_and_sink(legacy, pair):
-    r = resolve({"task_type": legacy})
-    assert (r.source_type, r.sink_type) == pair
-
-
-def test_new_rows_ignore_task_type():
-    r = resolve({"task_type": "transfer", "source_type": "s3", "sink_type": "postgres", "source_config": {"a": 1}})
-    assert (r.source_type, r.sink_type, r.source) == ("s3", "postgres", {"a": 1})
+@pytest.mark.parametrize("row", [{}, {"source_type": "s3"}, {"sink_type": "s3"}, {"source_type": "", "sink_type": "s3"}])
+def test_resolve_needs_both_ends(row):
+    with pytest.raises(RouteError, match="required"):
+        resolve(row)
 
 
 # ---- helpers ----

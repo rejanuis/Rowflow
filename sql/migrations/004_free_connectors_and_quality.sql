@@ -2,8 +2,8 @@
 --   1. free source/sink composition   (task_config.source_type / sink_type / staging_config)
 --   2. quality monitoring             (quality_check_config)
 -- Fresh installs do not need this file: sql/001_schema.sql already contains it.
--- Existing rows keep working: legacy task_type values (gcs_to_bq, bq_to_bq, pg_to_bq, bq_to_files) are
--- translated by the generator. Run this file, then re-run sql/003_views.sql, then trigger metadata_sync.
+-- Run this file, then 005_drop_task_type.sql (converts the old task_type rows and removes task_type and
+-- task_type_catalog), then re-run sql/003_views.sql, then trigger metadata_sync.
 BEGIN;
 
 INSERT INTO task_type_catalog(task_type, source_type, sink_type) VALUES ('transfer','*','*')
@@ -60,12 +60,3 @@ CREATE TRIGGER t_qc AFTER INSERT OR UPDATE OR DELETE ON quality_check_config
 CREATE INDEX ON quality_check_config (dag_id);
 
 COMMIT;
-
--- Optional, later: convert legacy rows to the free model (the generator does not require it).
---   UPDATE task_config SET task_type='transfer', source_type='gcs',      sink_type='bigquery' WHERE task_type='gcs_to_bq';
---   UPDATE task_config SET task_type='transfer', source_type='bigquery', sink_type='bigquery' WHERE task_type='bq_to_bq';
---   UPDATE task_config SET task_type='transfer', source_type='bigquery', sink_type='gcs'      WHERE task_type='bq_to_files';
---   UPDATE task_config SET task_type='transfer', source_type='postgres', sink_type='bigquery',
---          staging_config = jsonb_build_object('uri', 'gs://' || (source_config->>'staging_bucket') || '/' ||
---                           COALESCE(source_config->>'staging_prefix','staging/airflow'), 'format', 'json')
---    WHERE task_type='pg_to_bq';

@@ -50,10 +50,6 @@ Needed only by multi-step routes. `{"uri": "gs://bucket/path", "format": "parque
 - `conn_id` of a file location is the Google Cloud connection (default `google_cloud_default`) or AWS connection (default `aws_default`).
 - Postgres sink: all files load in **one transaction**, so `truncate` + load is all-or-nothing. Empty CSV fields become NULL; nested JSON becomes `jsonb` text.
 
-## Legacy task types
-
-Rows with `task_type` = `gcs_to_bq`, `bq_to_bq`, `pg_to_bq` or `bq_to_files` keep working unchanged (`legacy.py` translates them; `pg_to_bq`'s `staging_bucket` / `staging_prefix` become a JSON staging area). New rows leave `task_type` at its default `transfer`.
-
 ## Add a connector
 
 Create `connectors/<system>.py` that defines `SOURCE` and/or `SINK` (`Endpoint`, see `base.py`). It is discovered automatically.
