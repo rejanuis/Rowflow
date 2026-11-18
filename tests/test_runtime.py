@@ -81,13 +81,19 @@ def pg(tmp_path_factory):
     server.cleanup()
 
 
-@pytest.fixture
-def conn_factory(pg, monkeypatch):
+@pytest.fixture(params=["psycopg2", "psycopg3"])
+def conn_factory(pg, monkeypatch, request):
+    """The loader must work with both drivers (the Compose setup installs psycopg 3, Airflow itself uses psycopg2)."""
     import airflow.providers.postgres.hooks.postgres as hooks
+    if request.param == "psycopg3":
+        psycopg = pytest.importorskip("psycopg")
+        connect = lambda: psycopg.connect(pg.get_uri())
+    else:
+        connect = lambda: psycopg2.connect(pg.get_uri())
 
     class Hook:
         def __init__(self, postgres_conn_id): pass
-        def get_conn(self): return psycopg2.connect(pg.get_uri())
+        def get_conn(self): return connect()
     monkeypatch.setattr(hooks, "PostgresHook", Hook)
     con = psycopg2.connect(pg.get_uri())
     con.autocommit = True

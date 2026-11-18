@@ -252,7 +252,7 @@ docs/                             guides, architecture notes and the interactive
 
 **Alpha.** It has not run in production yet, so please report what you find.
 
-**What is tested.** The `pytest` suite runs against Airflow 3.0.6 with the Google, Amazon and Postgres providers, and a real Postgres:
+**What is tested.** The `pytest` suite runs against Airflow 3.0.6 and 3.4.0 (the current release) with the Google, Amazon and Postgres providers, and a real Postgres:
 
 - The SQL schema, views and constraints, including the group dependency table.
 - Validation rules, the route planner for all 16 source and sink combinations, and quality-check logic (with fake database and storage clients).
@@ -273,6 +273,9 @@ docs/                             guides, architecture notes and the interactive
 - The Postgres sink loads into an **existing** table and matches columns by name. There is no type mapping or table creation; BigQuery uses autodetect. Empty CSV fields become NULL, and nested JSON becomes `jsonb` text. Avro is not supported for Postgres.
 - No incremental loading or change capture. Put your own filter in the source SQL.
 - Dynamic task mapping works only for single-step routes (not database → database, `bigquery → s3` or `s3 → bigquery`).
+- Large tables: Postgres → GCS streams rows and keeps worker memory flat (4M rows peaked at 374 MB); Postgres → S3 reads the whole result into worker memory (about 1.2 GB for a million rows of 120 bytes). One extract task moves about 40 000 rows per second in a local test. Split big tables with dynamic mapping; sizing numbers and advice are in [OPERATIONS](docs/OPERATIONS.md#5c-large-tables-sizing-and-what-to-expect). Real networks and real BigQuery load times were not measured.
+- No Redshift connector, and nothing based on Apache Beam or Dataflow. Transformations are SQL: in the source query, or a BigQuery → BigQuery task.
+- Keep pandas and SQLAlchemy as your Airflow image ships them. On Airflow 3.0.x (SQLAlchemy 1.4), installing pandas 2.2 or 3.x broke `SqlToS3Operator` in my sandbox; Airflow 3.4.0 ships SQLAlchemy 2 and works with pandas 3.
 - Hive: no direct operator. Use a BigQuery → GCS task, then a Hive external table.
 
 *Quality monitoring*
@@ -306,12 +309,17 @@ docs/                             guides, architecture notes and the interactive
 - [ ] First production pilot and a load test of the generator at scale
 
 **Next: data movement**
+- [ ] Redshift connector (load from S3 with `COPY`, read with `UNLOAD`)
+- [ ] Bounded-memory Postgres → S3 extract (stream in batches instead of one pandas frame)
+- [ ] Optional Dataflow / Beam step for heavy row-level transforms or very large parallel reads
+- [ ] Partitioned extraction as a built-in option (split by date or key range without hand-written `mapping`)
 - [ ] Create the Postgres target table from the source schema, and explicit type mapping between databases
 - [ ] Automatic cleanup of staged files
 - [ ] Incremental loads (watermark column) as a built-in option
 - [ ] More connectors (MySQL, Snowflake, ...)
 
 **Next: quality and operations**
+- [ ] AI failure analysis with Airflow's Common AI provider: when a task fails, an agent reads the logs and posts a likely root cause in the alert (needs approval, cost and data-privacy decisions first)
 - [ ] Quality results table and history (without giving DAG code access to the config database)
 - [ ] Cycle check at insert time, and a migration tool for the SQL files
 - [ ] Per-team permissions and an SSO example

@@ -176,3 +176,27 @@ def test_dag_without_group_dependencies_key_still_builds(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert module.sales_daily.task_dict["export_csv"].upstream_task_ids == {"mart.daily_mart"}
+
+
+def test_big_table_can_be_split_with_mapping_on_a_postgres_to_s3_task(monkeypatch):
+    """The recipe in docs/OPERATIONS.md (5c): one task, one instance per date range, each with its own folder."""
+    server = fakeredis.FakeServer()
+    cfg = fresh()
+    task = next(t for t in cfg["tasks"] if t["task_id"] == "orders_to_s3")
+    task["mapping"] = [
+        {"source": {"sql": "select * from orders where created_at >= '2026-01-01' and created_at < '2026-02-01'"},
+         "sink": {"uri": "s3://lake/orders/2026-01/"}},
+        {"source": {"sql": "select * from orders where created_at >= '2026-02-01' and created_at < '2026-03-01'"},
+         "sink": {"uri": "s3://lake/orders/2026-02/"}}]
+    cfg["quality_checks"] = [c for c in cfg["quality_checks"] if c["task_id"] != "orders_to_s3"]   # keep the test focused
+    monkeypatch.setenv("CONFIG_CACHE_URL", "redis://fake/0")
+    monkeypatch.setattr(redis.Redis, "from_url", staticmethod(lambda url, **kw: fakeredis.FakeRedis(server=server)))
+    metadata_sync.publish(fakeredis.FakeRedis(server=server), {"sales_daily": cfg}, {"sales_daily"}, 1)
+    spec = importlib.util.spec_from_file_location("gen4", GENERATOR)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    mapped = module.sales_daily.task_dict["lake.orders_to_s3"]
+    assert type(mapped).__name__ == "MappedOperator"
+    entries = mapped.expand_input.value
+    assert [e["s3_key"] for e in entries] == ["orders/2026-01/part-0.parquet", "orders/2026-02/part-0.parquet"]
+    assert all("created_at >=" in e["query"] for e in entries)

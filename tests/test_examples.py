@@ -99,3 +99,8 @@ def test_dependency_example(payloads, dags):
     for ingest in ingests:                                            # multiple downstream
         assert dag.task_dict[ingest].downstream_task_ids == marts
     assert dag.task_dict["report"].upstream_task_ids == marts
+
+
+def test_postgres_extract_streams_rows_instead_of_loading_them_all(dags):
+    op = dags["ex_postgres_to_gcs"].task_dict["export_orders"]
+    assert op.use_server_side_cursor is True and op.cursor_itersize == 20_000

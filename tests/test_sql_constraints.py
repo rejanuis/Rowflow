@@ -76,3 +76,27 @@ def test_changes_mark_the_dag_dirty_and_deletes_cascade(cur):
     cur.execute("DELETE FROM task_group_config WHERE group_id = 'b'")                      # once it has no tasks
     cur.execute("SELECT count(*) AS n FROM group_dependency")
     assert cur.fetchone()["n"] == 0                                                        # edges go with their group
+
+
+# ---- the views file refuses to run against tables from an older version ----
+def views_error(cur):
+    try:
+        cur.execute((ROOT / "sql/003_views.sql").read_text())
+    except psycopg2.Error as e:
+        return str(e)
+    return None
+
+
+def test_views_file_runs_on_current_tables(cur):
+    assert views_error(cur) is None
+
+
+@pytest.mark.parametrize("breakage, advice", [
+    ("DROP TABLE group_dependency CASCADE", "migrations/006"),
+    ("ALTER TABLE task_config ADD COLUMN task_type text", "005_drop_task_type"),
+    ("ALTER TABLE task_config DROP COLUMN source_type CASCADE", "from an older version"),
+    ("DROP TABLE quality_check_config CASCADE", "from an older version")])
+def test_views_file_explains_what_to_run_when_tables_are_older(cur, breakage, advice):
+    cur.execute(breakage)
+    message = views_error(cur)
+    assert message and advice in message and "does not exist" not in message.split("\n")[0]

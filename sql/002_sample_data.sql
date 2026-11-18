@@ -35,6 +35,9 @@ INSERT INTO task_config(dag_id,task_id,group_id,source_type,sink_type,source_con
 INSERT INTO task_dependency VALUES
 ('sales_daily','daily_mart','mart_to_s3'),('sales_daily','orders_to_s3','s3_to_pg');
 
+-- Group dependency: every task of group ingest (and its quality gate) runs before group mart.
+INSERT INTO group_dependency(dag_id, upstream_group, downstream_group) VALUES ('sales_daily','ingest','mart');
+
 -- Quality monitoring: gate tasks run these checks at the end of a task group and at the end of the DAG.
 INSERT INTO quality_check_config(dag_id,check_id,scope,task_id,group_id,check_type,params,target,on_fail,blocking) VALUES
 -- blocking: runs right after orders_gcs; daily_mart waits for it

@@ -114,10 +114,10 @@ Runnable examples for all 16 source / sink combinations and for task and group d
 ### Upgrading an existing installation
 
 ```bash
-docker compose exec -T configdb psql -U postgres -d config < sql/migrations/004_free_connectors_and_quality.sql
-docker compose exec -T configdb psql -U postgres -d config < sql/migrations/005_drop_task_type.sql
-docker compose exec -T configdb psql -U postgres -d config < sql/migrations/006_group_dependency.sql
-docker compose exec -T configdb psql -U postgres -d config < sql/003_views.sql
+docker compose exec -T configdb psql -U postgres -d config -v ON_ERROR_STOP=1 < sql/migrations/004_free_connectors_and_quality.sql
+docker compose exec -T configdb psql -U postgres -d config -v ON_ERROR_STOP=1 < sql/migrations/005_drop_task_type.sql
+docker compose exec -T configdb psql -U postgres -d config -v ON_ERROR_STOP=1 < sql/migrations/006_group_dependency.sql
+docker compose exec -T configdb psql -U postgres -d config -v ON_ERROR_STOP=1 < sql/003_views.sql
 ```
 
 `005` converts rows that still use the old `task_type` values (`gcs_to_bq`, `bq_to_bq`, `pg_to_bq`, `bq_to_files`) to `source_type` / `sink_type`, then drops `task_config.task_type` and the `task_type_catalog` table. For `pg_to_bq` rows, `staging_bucket` / `staging_prefix` move to `staging_config`. Then trigger `metadata_sync`; it republishes every DAG because the payload changed. S3 routes and the Postgres file loader need `apache-airflow-providers-amazon`, `pandas` and `pyarrow` in the Airflow image (see `.env.example`).
@@ -138,6 +138,38 @@ WHERE dag_id = 'sales_daily' AND task_id = 'multi_tables';
 ```
 
 With mapping, each entry together with the base config must contain every required key. Mapping is only supported for single-step routes.
+
+## 5c. Large tables: sizing and what to expect
+
+Rowflow orchestrates; the rows are moved by Airflow operators and by small steps that run on an Airflow **worker**. What that means for size, measured with a 120-byte-per-row, 7-column Postgres table on the same machine (no network, so real runs will be slower):
+
+| Route | Where the work happens | Measured |
+|---|---|---|
+| Postgres → GCS (parquet) | worker streams rows with a server-side cursor | 1M rows: 25 s, 369 MB peak. 4M rows: 90 s, 374 MB peak (memory stays flat) |
+| Postgres → S3 | worker reads the **whole result** into pandas, then writes the file | 1M rows: 7 s, about 1.2 GB peak (real operator, Airflow 3.4.0), roughly 10 times the table size; it grows with the table |
+| files → Postgres | worker, in batches of `chunk_rows` (50000), one transaction | 1M rows: 5 s, 261 MB peak |
+| files → BigQuery, BigQuery → files, BigQuery → BigQuery | BigQuery itself (load, export and query jobs) | not limited by the worker |
+| GCS → GCS, S3 → S3 | server-side copy | not limited by the worker |
+| GCS ↔ S3 | file by file through the worker's disk | disk and bandwidth, not memory |
+
+(Airflow itself accounts for about 250 MB of each peak.)
+
+What to do with big tables:
+
+- **Rule of thumb:** one extract task moves roughly 40 000 rows per second here. 100 million rows is about 40 minutes, a billion about 7 hours. Split big tables instead of waiting.
+- **Split by range with dynamic mapping.** One task with a `mapping` list creates one task instance per entry, which Airflow runs in parallel; each entry overrides the source SQL. Postgres → GCS and Postgres → S3 are single-step routes, so mapping works:
+
+```sql
+UPDATE task_config SET mapping = '[
+  {"source": {"sql": "select * from orders where created_at >= date ''2026-01-01'' and created_at < date ''2026-02-01''"}},
+  {"source": {"sql": "select * from orders where created_at >= date ''2026-02-01'' and created_at < date ''2026-03-01''"}}
+]' WHERE dag_id = 'd' AND task_id = 'orders_to_s3';
+```
+
+  Give each entry its own output folder (`sink` override) so the parts do not overwrite each other.
+- **Postgres → S3 with big tables:** prefer the split above (keep each part below about 1M rows per GB of worker memory), or extract to GCS first.
+- **Size the worker** for the biggest single task: at least 2 GB for Postgres → S3 of a million-row part, and enough local disk for the largest file copied between GCS and S3.
+- **Index the column you split on**, and run extracts against a read replica when the table is hot.
 
 ## 6. Connections for real runs
 

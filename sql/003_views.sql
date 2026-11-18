@@ -2,6 +2,27 @@
 -- Column names of v_dag_metadata == keys of the DAG payload (what the generator and validator expect).
 -- Safe to re-run: the views are dropped and recreated, so a column can be added or removed.
 
+-- Stop with a clear message when the tables are older than this file (instead of a "column does not exist" error).
+DO $$
+BEGIN
+  IF to_regclass('task_config') IS NULL THEN
+    RAISE EXCEPTION 'Table task_config not found. Load sql/001_schema.sql first.';
+  END IF;
+  IF to_regclass('quality_check_config') IS NULL OR NOT EXISTS (
+       SELECT 1 FROM information_schema.columns
+       WHERE table_schema = current_schema() AND table_name = 'task_config' AND column_name = 'source_type') THEN
+    RAISE EXCEPTION 'The tables are from an older version. Run sql/migrations/004, 005 and 006 in order, then this file '
+                    '(a throw-away dev database can be recreated instead: docker compose down -v). See docs/OPERATIONS.md, "Upgrading an existing installation".';
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_schema = current_schema() AND table_name = 'task_config' AND column_name = 'task_type') THEN
+    RAISE EXCEPTION 'task_config still has the old task_type column. Run sql/migrations/005_drop_task_type.sql and 006_group_dependency.sql, then this file.';
+  END IF;
+  IF to_regclass('group_dependency') IS NULL THEN
+    RAISE EXCEPTION 'Table group_dependency not found. Run sql/migrations/006_group_dependency.sql, then this file.';
+  END IF;
+END $$;
+
 DROP VIEW IF EXISTS v_dag_metadata;
 DROP VIEW IF EXISTS v_active_check;
 DROP VIEW IF EXISTS v_active_group_dependency;

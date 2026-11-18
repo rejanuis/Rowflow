@@ -47,18 +47,25 @@ This creates `.env` (random JWT secret, API secret key, Fernet key, config DB pa
 
 ```bash
 docker compose up -d configdb
-docker compose exec -T configdb psql -U postgres -d config < sql/001_schema.sql
-docker compose exec -T configdb psql -U postgres -d config < sql/002_sample_data.sql
-docker compose exec -T configdb psql -U postgres -d config < sql/003_views.sql
+for f in 001_schema 002_sample_data 003_views; do
+  docker compose exec -T configdb psql -U postgres -d config -v ON_ERROR_STOP=1 < sql/$f.sql || break
+done
 ```
+
+`ON_ERROR_STOP=1` makes each file stop at its first error, and the loop stops at the first file that fails, so you never get a pile of follow-up errors. The order matters: `001` creates the tables, `002` adds the sample pipeline, `003` creates the views on top of the tables.
 
 Check that the sample pipeline is there:
 
 ```bash
-docker compose exec configdb psql -U postgres -d config -c "select dag_id, team_name, jsonb_array_length(tasks) as tasks from v_dag_metadata"
+docker compose exec configdb psql -U postgres -d config -c "select dag_id, team_name, jsonb_array_length(tasks) as tasks, jsonb_array_length(quality_checks) as checks from v_dag_metadata"
 ```
 
-Expected: one row, `sales_daily`, with 5 tasks.
+Expected: one row, `sales_daily`, with 9 tasks and 5 checks.
+
+> **Already have a config database from an earlier version?** If `001` says `relation ... already exists`, or `003` stops with `The tables are from an older version` (or the raw error `column t.source_type does not exist`), the tables on disk are older than the SQL files. Pick one:
+>
+> - **Throw-away dev database (simplest):** `docker compose down -v`, then `docker compose up -d configdb` and run the loop above again. This deletes the data in the volumes.
+> - **Keep your data:** apply the upgrade scripts in order, then the views: `sql/migrations/004_free_connectors_and_quality.sql`, `005_drop_task_type.sql`, `006_group_dependency.sql`, then `003_views.sql`. Commands are in [OPERATIONS.md](OPERATIONS.md#upgrading-an-existing-installation).
 
 > If `configdb` already existed from an earlier try with another password, Postgres keeps the old password. Either remove that volume (`docker compose down -v`, which deletes data) or run `ALTER USER postgres PASSWORD '<value of CONFIG_DB_PASSWORD>'`.
 
@@ -114,8 +121,10 @@ docker compose exec redis redis-cli -n 5 hkeys metadata:hashes
 
 After about a minute, `sales_daily` appears in the DAG list. In its Graph view you should see:
 
-- group `ingest` with a nested group `ingest_pg` (the Postgres extract and load pair)
-- `orders_gcs`, the mapped task `multi_tables`, then `daily_mart`, then `export_csv`
+- group `ingest` with a nested group `ingest_pg` (the Postgres to BigQuery extract and load pair), the mapped task `multi_tables`, and `orders_gcs` followed by its quality check `orders_gcs_quality`
+- group `mart` with `daily_mart`, which waits for all of `ingest` (a group dependency), then `export_csv`
+- group `lake` with tasks that use other sources and sinks: `orders_to_s3` (Postgres to S3), `mart_to_s3` (BigQuery to S3, two steps) and `s3_to_pg` (S3 to Postgres)
+- quality gate tasks named `quality_check` at the end of the groups that have checks, and `dag_quality_gate` as the very last task
 
 If it does not appear:
 
@@ -157,4 +166,7 @@ docker compose down -v        # stop and DELETE all data, including the config D
 | `no such table` for users or roles | Run the `fab-db migrate` command from step 5 again |
 | `ModuleNotFoundError: redis / psycopg / fab` | Packages not installed: check `_PIP_ADDITIONAL_REQUIREMENTS` in `.env`, then `docker compose up -d --force-recreate` |
 | `sync_cache` fails with a connection error | `docker compose ps`: `configdb` and `redis` must be up; check `CONFIG_DB_PASSWORD` matches the database (see step 3 note) |
+| `ERROR: column t.source_type does not exist` or `The tables are from an older version` when loading `003_views.sql` | The config database was created with an older `001_schema.sql`, so the tables are older than the views. Recreate a dev database (`docker compose down -v`, then step 3 again) or apply `sql/migrations/004`, `005`, `006` and then `003` (see step 3) |
+| `ERROR: relation "..." already exists` when loading `001_schema.sql` | The database already has tables. Same two choices as the row above |
+| `Table group_dependency not found` / `task_config still has the old task_type column` | The upgrade is half done: run the missing `sql/migrations/00x` file named in the message, then `003_views.sql` again |
 | `report` task is red | A DAG config is invalid. The task log names the DAG and the problem (see OPERATIONS) |
